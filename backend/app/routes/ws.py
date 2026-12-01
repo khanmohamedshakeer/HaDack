@@ -28,33 +28,45 @@ async def session_websocket(
     """Bidirectional WebRTC signaling & authorized remote-support channel."""
     payload = decode_access_token(token)
     if not payload:
-        logger.warning("WS rejected: invalid token for session=%s", session_id)
+        logger.warning("WS auth failed: invalid or expired token for session=%s", session_id)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
         return
 
     token_type = payload.get("token_type")
+    subject_id = payload.get("sub")
     if token_type not in ("operator", "device"):
-        logger.warning("WS rejected: invalid token_type=%s session=%s", token_type, session_id)
+        logger.warning("WS auth failed: invalid role=%s session=%s", token_type, session_id)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token type")
         return
 
     if token_type == "device" and payload.get("session_id") != session_id:
-        logger.warning("WS rejected: device session scope mismatch session=%s", session_id)
+        logger.warning(
+            "WS auth failed: device=%s session scope mismatch expected=%s",
+            subject_id,
+            session_id,
+        )
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session scope mismatch")
         return
 
     session = db.query(ResearchSession).filter(ResearchSession.id == session_id).first()
     if not session or session.status != "active":
-        logger.warning("WS rejected: session=%s not active", session_id)
+        logger.warning("WS rejected: session=%s not active (status=%s)", session_id, session.status if session else "missing")
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session is not active")
         return
 
     role = token_type
     await ws_manager.connect(session_id, role, websocket)
     peer_status = ws_manager.get_peer_status(session_id)
-    logger.info("WS connected: session=%s role=%s peers=%s", session_id, role, peer_status)
+    logger.info(
+        "WS accepted: session=%s role=%s subject=%s presence=%s",
+        session_id,
+        role,
+        subject_id,
+        peer_status,
+    )
     await ws_manager.broadcast_room(session_id, {"type": "peer_status", **peer_status})
 
+    disconnect_reason = "client_closed"
     try:
         while True:
             raw_text = await websocket.receive_text()
@@ -69,6 +81,7 @@ async def session_websocket(
 
             db.refresh(session)
             if session.status != "active":
+                disconnect_reason = f"session_status_{session.status}"
                 await websocket.send_json({"type": "session_ended", "status": session.status})
                 break
 
@@ -113,7 +126,7 @@ async def session_websocket(
                 record_audit_event(
                     db,
                     actor_type="operator",
-                    actor_id=payload.get("sub"),
+                    actor_id=subject_id,
                     action="session.remote_support_action",
                     target_type="session",
                     target_id=session_id,
@@ -122,11 +135,12 @@ async def session_websocket(
 
             elif msg_type == "terminate_session":
                 reason = str(message.get("reason") or f"Terminated by {role}")[:255]
+                disconnect_reason = f"terminated_by_{role}"
                 terminate_session(db, session_id, reason=reason, new_status="terminated")
                 record_audit_event(
                     db,
                     actor_type=role,
-                    actor_id=payload.get("sub"),
+                    actor_id=subject_id,
                     action="session.terminated_ws",
                     target_type="session",
                     target_id=session_id,
@@ -141,10 +155,16 @@ async def session_websocket(
             elif msg_type == "ping":
                 await websocket.send_json({"type": "pong"})
 
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        disconnect_reason = f"ws_disconnect_code_{exc.code}"
     finally:
         ws_manager.disconnect(session_id, role)
         peer_status = ws_manager.get_peer_status(session_id)
-        logger.info("WS disconnected: session=%s role=%s peers=%s", session_id, role, peer_status)
+        logger.info(
+            "WS disconnected: session=%s role=%s reason=%s presence=%s",
+            session_id,
+            role,
+            disconnect_reason,
+            peer_status,
+        )
         await ws_manager.broadcast_room(session_id, {"type": "peer_status", **peer_status})

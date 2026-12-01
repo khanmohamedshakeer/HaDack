@@ -3,6 +3,7 @@ package com.hadack.client.network
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -40,13 +41,15 @@ class HaDackApiClient(private val baseUrl: String) {
                 throw IllegalStateException("Verification failed (${response.code}): $body")
             }
             val json = JSONObject(body)
-            InvitationDetails(
+            val details = InvitationDetails(
                 sessionId = json.getString("session_id"),
                 title = json.getString("title"),
                 purpose = json.getString("purpose"),
                 operatorName = json.getString("operator_name"),
                 expiresAt = json.getString("expires_at"),
             )
+            Log.i("HaDackClient", "Invitation verified: sessionId=${details.sessionId} operator=${details.operatorName}")
+            details
         }
     }
 
@@ -93,12 +96,17 @@ class HaDackApiClient(private val baseUrl: String) {
             }
             val json = JSONObject(body)
             val session = json.getJSONObject("session")
-            AuthorizationResult(
+            val result = AuthorizationResult(
                 sessionId = session.getString("id"),
                 deviceId = json.getString("device_id"),
                 deviceToken = if (json.isNull("device_token")) null else json.getString("device_token"),
                 message = json.getString("message"),
             )
+            Log.i(
+                "HaDackClient",
+                "Session authorization result: sessionId=${result.sessionId} deviceId=${result.deviceId} approved=${result.deviceToken != null}"
+            )
+            result
         }
     }
 

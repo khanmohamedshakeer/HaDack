@@ -9,7 +9,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import com.hadack.client.accessibility.HaDackSupportService
 import okhttp3.OkHttpClient
@@ -36,24 +38,40 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Foreground service that manages user-approved MediaProjection screen capture,
- * WebRTC video track publishing, and authenticated WebSocket signaling.
+ * Foreground service that maintains authenticated WebSocket session presence,
+ * heartbeats, auto-reconnects, and user-approved MediaProjection WebRTC streaming.
  */
 class ScreenShareService : Service() {
 
     companion object {
         private const val TAG = "HaDackScreenShare"
+        const val ACTION_CONNECT_SESSION = "com.hadack.client.ACTION_CONNECT_SESSION"
+        const val ACTION_START_PROJECTION = "com.hadack.client.ACTION_START_PROJECTION"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA_INTENT = "data_intent"
         const val EXTRA_WS_URL = "ws_url"
+        const val EXTRA_SESSION_ID = "session_id"
         private const val CHANNEL_ID = "hadack_screen_share"
         private const val NOTIFICATION_ID = 4101
+        private const val HEARTBEAT_INTERVAL_MS = 15_000L
+        private const val RECONNECT_DELAY_MS = 3_000L
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val okHttpClient = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private var activeWsUrl: String? = null
+    private var activeSessionId: String? = null
+    private var isStopping = false
     private var webSocket: WebSocket? = null
+    private var wsOpen = false
+
     private var eglBase: EglBase? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
@@ -64,39 +82,90 @@ class ScreenShareService : Service() {
     private val pendingIce = mutableListOf<IceCandidate>()
     private val capturedFrames = AtomicInteger(0)
 
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (isStopping) return
+            if (wsOpen) {
+                val sent = webSocket?.send(JSONObject().put("type", "ping").toString()) == true
+                Log.i(TAG, "Heartbeat ping sent=$sent sessionId=$activeSessionId")
+            }
+            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        createNotificationChannel()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                buildNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, buildNotification())
+        ensureForeground(includeProjectionType = intent?.action == ACTION_START_PROJECTION)
+
+        when (intent?.action) {
+            ACTION_CONNECT_SESSION, null -> {
+                val wsUrl = intent?.getStringExtra(EXTRA_WS_URL)
+                val sessionId = intent?.getStringExtra(EXTRA_SESSION_ID)
+                if (wsUrl.isNullOrBlank()) {
+                    Log.e(TAG, "Missing WebSocket URL; stopping service")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                activeWsUrl = wsUrl
+                activeSessionId = sessionId
+                isStopping = false
+                connectWebSocket(wsUrl)
+                mainHandler.removeCallbacks(heartbeatRunnable)
+                mainHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS)
+            }
+
+            ACTION_START_PROJECTION -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val dataIntent = intent.getParcelableExtra<Intent>(EXTRA_DATA_INTENT)
+                val wsUrl = intent.getStringExtra(EXTRA_WS_URL) ?: activeWsUrl
+                val sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: activeSessionId
+
+                if (resultCode != Activity.RESULT_OK || dataIntent == null || wsUrl.isNullOrBlank()) {
+                    Log.e(TAG, "Missing MediaProjection result or WebSocket URL")
+                    return START_NOT_STICKY
+                }
+                activeWsUrl = wsUrl
+                activeSessionId = sessionId
+                initWebRtcAndStartCapture(dataIntent)
+                if (!wsOpen) {
+                    connectWebSocket(wsUrl)
+                } else {
+                    createAndSendOffer()
+                }
+            }
         }
-        Log.i(TAG, "Foreground service started for MediaProjection")
-
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-            ?: Activity.RESULT_CANCELED
-        @Suppress("DEPRECATION")
-        val dataIntent = intent?.getParcelableExtra<Intent>(EXTRA_DATA_INTENT)
-        val wsUrl = intent?.getStringExtra(EXTRA_WS_URL)
-
-        if (resultCode != Activity.RESULT_OK || dataIntent == null || wsUrl.isNullOrBlank()) {
-            Log.e(TAG, "Missing MediaProjection result or WebSocket URL; stopping service")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        initWebRtcAndStartCapture(dataIntent)
-        connectWebSocket(wsUrl)
         return START_NOT_STICKY
     }
 
+    private fun ensureForeground(includeProjectionType: Boolean) {
+        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgsType = if (includeProjectionType) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+            } else {
+                0
+            }
+            if (fgsType != 0) {
+                startForeground(NOTIFICATION_ID, buildNotification(), fgsType)
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification())
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        }
+    }
+
     private fun initWebRtcAndStartCapture(dataIntent: Intent) {
+        if (peerConnection != null) {
+            Log.i(TAG, "WebRTC already initialized; creating offer")
+            createAndSendOffer()
+            return
+        }
+
         eglBase = EglBase.create()
         val initOptions = PeerConnectionFactory.InitializationOptions.builder(applicationContext)
             .createInitializationOptions()
@@ -154,9 +223,7 @@ class ScreenShareService : Service() {
                 override fun onAddStream(stream: MediaStream) {}
                 override fun onRemoveStream(stream: MediaStream) {}
                 override fun onDataChannel(dc: DataChannel) {}
-                override fun onRenegotiationNeeded() {
-                    Log.i(TAG, "WebRTC renegotiation needed")
-                }
+                override fun onRenegotiationNeeded() {}
                 override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {}
             }
         )
@@ -171,7 +238,7 @@ class ScreenShareService : Service() {
             }
         )
         screenCapturer = capturer
-        Log.i(TAG, "MediaProjection started")
+        Log.i(TAG, "MediaProjection started for sessionId=$activeSessionId")
 
         surfaceTextureHelper = SurfaceTextureHelper.create("HaDackCaptureThread", eglBase!!.eglBaseContext)
         videoSource = peerConnectionFactory!!.createVideoSource(capturer.isScreencast)
@@ -202,12 +269,15 @@ class ScreenShareService : Service() {
         videoTrack = peerConnectionFactory!!.createVideoTrack("hadack_screen_track", videoSource)
         videoTrack!!.setEnabled(true)
         val sender = peerConnection?.addTrack(videoTrack, listOf("hadack_stream"))
-        Log.i(TAG, "Video track published to PeerConnection: senderId=${sender?.id()} enabled=${videoTrack?.enabled()}")
+        Log.i(TAG, "Video track published: senderId=${sender?.id()} enabled=${videoTrack?.enabled()}")
+
+        if (wsOpen) {
+            createAndSendOffer()
+        }
     }
 
     private fun createAndSendOffer() {
         val pc = peerConnection ?: return
-        val constraints = MediaConstraints()
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(desc: SessionDescription) {
                 pc.setLocalDescription(object : SdpObserver {
@@ -220,7 +290,7 @@ class ScreenShareService : Service() {
                             })
                         }
                         val sent = webSocket?.send(payload.toString()) == true
-                        Log.i(TAG, "Sent webrtc_offer to signaling channel: sent=$sent")
+                        Log.i(TAG, "Sent webrtc_offer: sent=$sent")
                     }
 
                     override fun onSetFailure(error: String?) {
@@ -238,22 +308,37 @@ class ScreenShareService : Service() {
 
             override fun onSetSuccess() {}
             override fun onSetFailure(p0: String?) {}
-        }, constraints)
+        }, MediaConstraints())
     }
 
     private fun connectWebSocket(wsUrl: String) {
-        val client = OkHttpClient()
+        val safeTarget = wsUrl.substringBefore("?")
+        Log.i(TAG, "Connecting WebSocket: $safeTarget sessionId=$activeSessionId")
+        webSocket?.cancel()
+
         val request = Request.Builder().url(wsUrl).build()
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+        webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(TAG, "Signaling WebSocket opened")
-                createAndSendOffer()
+                wsOpen = true
+                Log.i(TAG, "WebSocket connected & authenticated (HTTP ${response.code}) sessionId=$activeSessionId")
+                if (peerConnection != null) {
+                    createAndSendOffer()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
                     val json = JSONObject(text)
                     when (json.optString("type")) {
+                        "pong" -> {
+                            Log.i(TAG, "Heartbeat pong received sessionId=$activeSessionId")
+                        }
+                        "peer_status" -> {
+                            Log.i(
+                                TAG,
+                                "Presence update: device_connected=${json.optBoolean("device_connected")} operator_connected=${json.optBoolean("operator_connected")}"
+                            )
+                        }
                         "request_offer" -> {
                             Log.i(TAG, "Dashboard requested WebRTC offer")
                             createAndSendOffer()
@@ -300,6 +385,7 @@ class ScreenShareService : Service() {
                         }
                         "session_ended" -> {
                             Log.i(TAG, "Session ended by remote peer")
+                            isStopping = true
                             HaDackSupportService.isAuthorizedSessionActive = false
                             stopSelf()
                         }
@@ -310,17 +396,37 @@ class ScreenShareService : Service() {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(TAG, "Signaling WebSocket failure: ${t.message}")
+                wsOpen = false
+                Log.e(TAG, "WebSocket connection error: ${t.message} code=${response?.code}")
+                scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "Signaling WebSocket closed: code=$code reason=$reason")
+                wsOpen = false
+                Log.i(TAG, "WebSocket closed: code=$code reason=$reason")
+                if (code != 1000 && code != 1008) {
+                    scheduleReconnect()
+                }
             }
         })
     }
 
+    private fun scheduleReconnect() {
+        val url = activeWsUrl ?: return
+        if (isStopping) return
+        mainHandler.postDelayed({
+            if (!isStopping && !wsOpen) {
+                Log.i(TAG, "Reconnecting WebSocket for sessionId=$activeSessionId")
+                connectWebSocket(url)
+            }
+        }, RECONNECT_DELAY_MS)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        isStopping = true
+        wsOpen = false
+        mainHandler.removeCallbacksAndMessages(null)
         HaDackSupportService.isAuthorizedSessionActive = false
         try {
             screenCapturer?.stopCapture()
@@ -358,7 +464,7 @@ class ScreenShareService : Service() {
         }
         return builder
             .setContentTitle("HaDack Research Session Active")
-            .setContentText("Screen sharing is active with your explicit consent.")
+            .setContentText("Connected with your explicit consent.")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()

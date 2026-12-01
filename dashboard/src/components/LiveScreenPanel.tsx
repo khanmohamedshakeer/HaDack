@@ -42,6 +42,7 @@ export const LiveScreenPanel: React.FC<LiveScreenPanelProps> = ({ session, onTer
       : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
     const wsUrl = `${wsBase}/ws/sessions/${session.id}?token=${encodeURIComponent(token)}`;
 
+    appendLog(`Session ID: ${session.id}`);
     appendLog(`Connecting WebSocket (${wsBase}/ws/sessions/${session.id})`);
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
@@ -118,8 +119,12 @@ export const LiveScreenPanel: React.FC<LiveScreenPanelProps> = ({ session, onTer
         const msg = JSON.parse(event.data);
         if (msg.type === 'peer_status') {
           const connected = Boolean(msg.device_connected);
+          const opConnected = Boolean(msg.operator_connected);
+          const peerCount = Number(connected) + Number(opConnected);
           setDeviceConnected(connected);
-          appendLog(`Peer status: device_connected=${connected}`);
+          appendLog(
+            `Presence update: device_connected=${connected} operator_connected=${opConnected} peers=${peerCount}`
+          );
           if (connected && !hasVideoStream) {
             ws.send(JSON.stringify({ type: 'request_offer' }));
           }

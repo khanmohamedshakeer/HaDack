@@ -6,6 +6,7 @@ import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -28,21 +29,37 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val initialToken = intent?.data?.lastPathSegment.orEmpty()
+        val dataUri = intent?.data
+        val initialToken = dataUri?.lastPathSegment.orEmpty()
+        val initialServer = dataUri?.getQueryParameter("server")
+            ?: "https://governing-configuring-currency-achieving.trycloudflare.com"
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                HaDackClientScreen(initialToken = initialToken)
+                HaDackClientScreen(
+                    initialToken = initialToken,
+                    initialServerUrl = initialServer
+                )
             }
         }
     }
 }
 
+private fun buildWsUrl(serverUrl: String, sessionId: String, deviceToken: String): String {
+    val clean = serverUrl.trim().trimEnd('/')
+    val wsScheme = if (clean.startsWith("https")) "wss" else "ws"
+    val host = clean.removePrefix("https://").removePrefix("http://")
+    return "$wsScheme://$host/ws/sessions/$sessionId?token=$deviceToken"
+}
+
 @Composable
-fun HaDackClientScreen(initialToken: String = "") {
+fun HaDackClientScreen(
+    initialToken: String = "",
+    initialServerUrl: String = "https://governing-configuring-currency-achieving.trycloudflare.com",
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var serverUrl by remember { mutableStateOf("http://10.0.2.2:8000") }
+    var serverUrl by remember { mutableStateOf(initialServerUrl) }
     var invitationToken by remember { mutableStateOf(initialToken) }
     var invitation by remember { mutableStateOf<InvitationDetails?>(null) }
     var authResult by remember { mutableStateOf<AuthorizationResult?>(null) }
@@ -55,23 +72,22 @@ fun HaDackClientScreen(initialToken: String = "") {
     ) { result ->
         val session = authResult
         if (result.resultCode == Activity.RESULT_OK && result.data != null && session?.deviceToken != null) {
-            val wsScheme = if (serverUrl.startsWith("https")) "wss" else "ws"
-            val host = serverUrl.removePrefix("https://").removePrefix("http://").trimEnd('/')
-            val wsUrl = "$wsScheme://$host/ws/sessions/${session.sessionId}?token=${session.deviceToken}"
-
+            val wsUrl = buildWsUrl(serverUrl, session.sessionId, session.deviceToken)
             val serviceIntent = Intent(context, ScreenShareService::class.java).apply {
+                action = ScreenShareService.ACTION_START_PROJECTION
                 putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(ScreenShareService.EXTRA_DATA_INTENT, result.data)
                 putExtra(ScreenShareService.EXTRA_WS_URL, wsUrl)
+                putExtra(ScreenShareService.EXTRA_SESSION_ID, session.sessionId)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(serviceIntent)
             } else {
                 context.startService(serviceIntent)
             }
-            statusText = "Authorized screen sharing started."
+            statusText = "Connected & streaming screen for session ${session.sessionId}."
         } else {
-            statusText = "Screen sharing permission was declined by system prompt."
+            statusText = "Device connected (screen sharing permission declined)."
         }
     }
 
@@ -94,7 +110,7 @@ fun HaDackClientScreen(initialToken: String = "") {
 
         OutlinedTextField(
             value = invitationToken,
-            onValueChange = { invitationToken = it.substringAfterLast("/") },
+            onValueChange = { invitationToken = it.substringAfterLast("/").substringBefore("?") },
             label = { Text("Invitation Token or URL") },
             modifier = Modifier.fillMaxWidth()
         )
@@ -103,10 +119,11 @@ fun HaDackClientScreen(initialToken: String = "") {
             onClick = {
                 scope.launch {
                     try {
-                        val api = HaDackApiClient(serverUrl)
+                        val api = HaDackApiClient(serverUrl.trim())
                         invitation = api.verifyInvitation(invitationToken.trim())
-                        statusText = "Invitation verified. Review session purpose below."
+                        statusText = "Invitation verified (Session: ${invitation?.sessionId})."
                     } catch (e: Exception) {
+                        Log.e("HaDackClient", "Invitation verification failed: ${e.message}")
                         statusText = e.message ?: "Verification failed"
                     }
                 }
@@ -136,7 +153,7 @@ fun HaDackClientScreen(initialToken: String = "") {
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
-                                    val api = HaDackApiClient(serverUrl)
+                                    val api = HaDackApiClient(serverUrl.trim())
                                     val res = api.authorizeSession(
                                         context,
                                         invitationToken.trim(),
@@ -155,20 +172,41 @@ fun HaDackClientScreen(initialToken: String = "") {
                         Button(
                             onClick = {
                                 scope.launch {
-                                    val api = HaDackApiClient(serverUrl)
-                                    val res = api.authorizeSession(
-                                        context,
-                                        invitationToken.trim(),
-                                        approved = true,
-                                        screenSharingConsented = screenShareConsent,
-                                        remoteSupportConsented = remoteSupportConsent
-                                    )
-                                    authResult = res
-                                    HaDackSupportService.isAuthorizedSessionActive = remoteSupportConsent
-                                    statusText = res.message
-                                    if (screenShareConsent && res.deviceToken != null) {
-                                        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                                        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                    try {
+                                        val api = HaDackApiClient(serverUrl.trim())
+                                        val res = api.authorizeSession(
+                                            context,
+                                            invitationToken.trim(),
+                                            approved = true,
+                                            screenSharingConsented = screenShareConsent,
+                                            remoteSupportConsented = remoteSupportConsent
+                                        )
+                                        authResult = res
+                                        HaDackSupportService.isAuthorizedSessionActive = remoteSupportConsent
+
+                                        if (res.deviceToken != null) {
+                                            // Connect authenticated WebSocket presence immediately
+                                            val wsUrl = buildWsUrl(serverUrl, res.sessionId, res.deviceToken)
+                                            val connectIntent = Intent(context, ScreenShareService::class.java).apply {
+                                                action = ScreenShareService.ACTION_CONNECT_SESSION
+                                                putExtra(ScreenShareService.EXTRA_WS_URL, wsUrl)
+                                                putExtra(ScreenShareService.EXTRA_SESSION_ID, res.sessionId)
+                                            }
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                                context.startForegroundService(connectIntent)
+                                            } else {
+                                                context.startService(connectIntent)
+                                            }
+                                            statusText = "Device connected to session ${res.sessionId}."
+
+                                            if (screenShareConsent) {
+                                                val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                            }
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e("HaDackClient", "Session approval failed: ${e.message}")
+                                        statusText = e.message ?: "Approval failed"
                                     }
                                 }
                             },
