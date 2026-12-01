@@ -1,0 +1,203 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Monitor, MousePointerClick, PhoneOff, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
+import { getStoredToken } from '../services/api';
+import type { ResearchSession } from '../types';
+
+interface LiveScreenPanelProps {
+  session: ResearchSession;
+  onTerminate: () => void;
+}
+
+export const LiveScreenPanel: React.FC<LiveScreenPanelProps> = ({ session, onTerminate }) => {
+  const [wsConnected, setWsConnected] = useState(false);
+  const [deviceConnected, setDeviceConnected] = useState(false);
+  const [latestFrame, setLatestFrame] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string>('Connecting to signaling channel...');
+  const wsRef = useRef<WebSocket | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+
+  useEffect(() => {
+    const token = getStoredToken();
+    if (!token || session.status !== 'active') return;
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws/sessions/${session.id}?token=${encodeURIComponent(token)}`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    });
+    pcRef.current = pc;
+
+    pc.ontrack = (event) => {
+      if (videoRef.current && event.streams[0]) {
+        videoRef.current.srcObject = event.streams[0];
+        setStatusMessage('Live WebRTC stream active');
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'webrtc_ice',
+            candidate: event.candidate,
+          })
+        );
+      }
+    };
+
+    ws.onopen = () => {
+      setWsConnected(true);
+      setStatusMessage('Signaling channel connected. Waiting for Android device stream...');
+    };
+
+    ws.onmessage = async (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'peer_status') {
+          setDeviceConnected(Boolean(msg.device_connected));
+        } else if (msg.type === 'screen_frame' && typeof msg.data === 'string') {
+          setLatestFrame(`data:image/jpeg;base64,${msg.data}`);
+          setStatusMessage('Receiving authorized screen frames');
+        } else if (msg.type === 'webrtc_offer' && msg.sdp) {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          ws.send(JSON.stringify({ type: 'webrtc_answer', sdp: answer }));
+        } else if (msg.type === 'webrtc_ice' && msg.candidate) {
+          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+        } else if (msg.type === 'session_ended') {
+          setStatusMessage(`Session ended: ${msg.reason || msg.status}`);
+        } else if (msg.type === 'error') {
+          setStatusMessage(msg.detail || 'Signaling error');
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onclose = () => {
+      setWsConnected(false);
+    };
+
+    return () => {
+      ws.close();
+      pc.close();
+    };
+  }, [session.id, session.status]);
+
+  const sendRemoteSupportAction = (action: string, extra: Record<string, unknown> = {}) => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(
+      JSON.stringify({
+        type: 'remote_support_action',
+        action,
+        ...extra,
+      })
+    );
+  };
+
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-[#111115] p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-4">
+        <div>
+          <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+            <Monitor className="h-4 w-4 text-emerald-400" />
+            Live Session View — {session.title}
+          </h3>
+          <p className="text-xs text-zinc-400 mt-0.5">{statusMessage}</p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border ${
+              wsConnected && deviceConnected
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+            }`}
+          >
+            {wsConnected && deviceConnected ? (
+              <Wifi className="h-3.5 w-3.5" />
+            ) : (
+              <WifiOff className="h-3.5 w-3.5" />
+            )}
+            {deviceConnected ? 'Device Connected' : 'Awaiting Device'}
+          </span>
+
+          <button
+            onClick={onTerminate}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 text-xs font-medium transition-colors"
+          >
+            <PhoneOff className="h-3.5 w-3.5" />
+            End Session
+          </button>
+        </div>
+      </div>
+
+      {/* Consent badges */}
+      <div className="flex flex-wrap gap-2 text-xs">
+        <span
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border ${
+            session.screen_sharing_consented
+              ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+              : 'bg-zinc-900 border-zinc-800 text-zinc-500'
+          }`}
+        >
+          <ShieldCheck className="h-3.5 w-3.5" />
+          Screen Sharing: {session.screen_sharing_consented ? 'Approved' : 'Not Consented'}
+        </span>
+        <span
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border ${
+            session.remote_support_consented
+              ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+              : 'bg-zinc-900 border-zinc-800 text-zinc-500'
+          }`}
+        >
+          <MousePointerClick className="h-3.5 w-3.5" />
+          Remote Support: {session.remote_support_consented ? 'Approved' : 'View-Only'}
+        </span>
+      </div>
+
+      {/* Viewport */}
+      <div className="relative aspect-video max-h-[420px] w-full rounded-lg bg-black border border-zinc-800 flex items-center justify-center overflow-hidden">
+        <video ref={videoRef} autoPlay playsInline className="h-full w-full object-contain" />
+        {latestFrame && (
+          <img
+            src={latestFrame}
+            alt="Authorized Android screen frame"
+            className="absolute inset-0 h-full w-full object-contain"
+          />
+        )}
+        {!latestFrame && (
+          <div className="text-center px-6">
+            <Monitor className="h-10 w-10 text-zinc-700 mx-auto mb-2" />
+            <p className="text-xs text-zinc-500">
+              {session.screen_sharing_consented
+                ? 'Stream will render here once the Android client starts MediaProjection.'
+                : 'Device owner did not enable screen sharing for this session.'}
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Authorized remote-support controls */}
+      {session.remote_support_consented && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <span className="text-xs text-zinc-400 mr-2">Authorized Navigation:</span>
+          {['back', 'home', 'recents', 'scroll_down', 'scroll_up'].map((act) => (
+            <button
+              key={act}
+              onClick={() => sendRemoteSupportAction(act)}
+              className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 transition-colors"
+            >
+              {act.replace('_', ' ')}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};

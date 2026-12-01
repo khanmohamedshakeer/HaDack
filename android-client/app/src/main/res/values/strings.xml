@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">HaDack Research Client</string>
+    <string name="accessibility_service_label">HaDack Authorized Remote Support</string>
+    <string name="accessibility_service_description">Executes explicitly authorized navigation actions during an active HaDack research session.</string>
+</resources>
