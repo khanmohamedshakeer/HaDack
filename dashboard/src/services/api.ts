@@ -11,6 +11,7 @@ import type {
 } from '../types';
 
 const TOKEN_STORAGE_KEY = 'hadack_operator_token';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '';
 
 export function getStoredToken(): string | null {
   return sessionStorage.getItem(TOKEN_STORAGE_KEY);
@@ -34,7 +35,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;
     try {
@@ -191,7 +192,7 @@ export const api = {
 
   downloadAssessmentPdf: async (assessmentId: string) => {
     const token = getStoredToken();
-    const res = await fetch(`/api/v1/reports/assessments/${assessmentId}/pdf`, {
+    const res = await fetch(`${API_BASE_URL}/api/v1/reports/assessments/${assessmentId}/pdf`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) {

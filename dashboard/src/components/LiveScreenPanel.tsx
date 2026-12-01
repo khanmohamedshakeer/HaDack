@@ -21,8 +21,11 @@ export const LiveScreenPanel: React.FC<LiveScreenPanelProps> = ({ session, onTer
     const token = getStoredToken();
     if (!token || session.status !== 'active') return;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/sessions/${session.id}?token=${encodeURIComponent(token)}`;
+    const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '');
+    const wsBase = apiBase
+      ? apiBase.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')
+      : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
+    const wsUrl = `${wsBase}/ws/sessions/${session.id}?token=${encodeURIComponent(token)}`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
