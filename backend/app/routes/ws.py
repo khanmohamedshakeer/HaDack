@@ -1,6 +1,7 @@
 """Authenticated WebSocket signaling & authorized remote-support relay."""
 
 import json
+import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, status
@@ -13,6 +14,7 @@ from app.services.audit_service import record_audit_event
 from app.services.session_service import terminate_session
 from app.services.ws_manager import ws_manager
 
+logger = logging.getLogger("hadack.ws")
 router = APIRouter(tags=["WebSocket Signaling"])
 
 
@@ -26,29 +28,32 @@ async def session_websocket(
     """Bidirectional WebRTC signaling & authorized remote-support channel."""
     payload = decode_access_token(token)
     if not payload:
+        logger.warning("WS rejected: invalid token for session=%s", session_id)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
         return
 
     token_type = payload.get("token_type")
     if token_type not in ("operator", "device"):
+        logger.warning("WS rejected: invalid token_type=%s session=%s", token_type, session_id)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token type")
         return
 
     if token_type == "device" and payload.get("session_id") != session_id:
+        logger.warning("WS rejected: device session scope mismatch session=%s", session_id)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session scope mismatch")
         return
 
     session = db.query(ResearchSession).filter(ResearchSession.id == session_id).first()
     if not session or session.status != "active":
+        logger.warning("WS rejected: session=%s not active", session_id)
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Session is not active")
         return
 
     role = token_type
     await ws_manager.connect(session_id, role, websocket)
-    await ws_manager.broadcast_room(
-        session_id,
-        {"type": "peer_status", **ws_manager.get_peer_status(session_id)},
-    )
+    peer_status = ws_manager.get_peer_status(session_id)
+    logger.info("WS connected: session=%s role=%s peers=%s", session_id, role, peer_status)
+    await ws_manager.broadcast_room(session_id, {"type": "peer_status", **peer_status})
 
     try:
         while True:
@@ -62,23 +67,42 @@ async def session_websocket(
             msg_type = message.get("type")
             target_role = "device" if role == "operator" else "operator"
 
-            # Refresh session consent state from DB
             db.refresh(session)
             if session.status != "active":
                 await websocket.send_json({"type": "session_ended", "status": session.status})
                 break
 
-            if msg_type in ("webrtc_offer", "webrtc_answer", "webrtc_ice", "screen_frame", "screen_state"):
+            if msg_type in (
+                "webrtc_offer",
+                "webrtc_answer",
+                "webrtc_ice",
+                "request_offer",
+                "screen_frame",
+                "screen_state",
+            ):
                 if not session.screen_sharing_consented:
                     await websocket.send_json(
                         {"type": "error", "detail": "Screen sharing has not been consented by device owner."}
                     )
                     continue
-                await ws_manager.send_to_role(session_id, target_role, {**message, "sender": role})
+                delivered = await ws_manager.send_to_role(
+                    session_id, target_role, {**message, "sender": role}
+                )
+                if msg_type != "screen_frame":
+                    logger.info(
+                        "WS relay: session=%s %s -> %s type=%s delivered=%s",
+                        session_id,
+                        role,
+                        target_role,
+                        msg_type,
+                        delivered,
+                    )
 
             elif msg_type == "remote_support_action":
                 if role != "operator":
-                    await websocket.send_json({"type": "error", "detail": "Only operators may send support actions."})
+                    await websocket.send_json(
+                        {"type": "error", "detail": "Only operators may send support actions."}
+                    )
                     continue
                 if not session.remote_support_consented:
                     await websocket.send_json(
@@ -121,7 +145,6 @@ async def session_websocket(
         pass
     finally:
         ws_manager.disconnect(session_id, role)
-        await ws_manager.broadcast_room(
-            session_id,
-            {"type": "peer_status", **ws_manager.get_peer_status(session_id)},
-        )
+        peer_status = ws_manager.get_peer_status(session_id)
+        logger.info("WS disconnected: session=%s role=%s peers=%s", session_id, role, peer_status)
+        await ws_manager.broadcast_room(session_id, {"type": "peer_status", **peer_status})

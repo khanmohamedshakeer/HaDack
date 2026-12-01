@@ -27,7 +27,11 @@ class Settings(BaseSettings):
     DEVICE_TOKEN_EXPIRE_MINUTES: int = 120
 
     # CORS
-    CORS_ORIGINS: List[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    CORS_ORIGINS: List[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://hadack.hadack-lab.workers.dev",
+    ]
 
     # Rate limiting
     RATE_LIMIT_REQUESTS: int = 60
