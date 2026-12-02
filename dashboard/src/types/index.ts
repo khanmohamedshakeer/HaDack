@@ -38,7 +38,7 @@ export interface ResearchSession {
   purpose: string;
   operator_id: string;
   device_id: string | null;
-  status: 'pending_approval' | 'active' | 'declined' | 'expired' | 'terminated' | 'revoked';
+  status: 'pending_approval' | 'active' | 'completed' | 'declined' | 'expired' | 'terminated' | 'revoked';
   screen_sharing_consented: boolean;
   remote_support_consented: boolean;
   created_at: string;

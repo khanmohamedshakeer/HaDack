@@ -130,6 +130,53 @@ def verify_invitation_token(db: Session, raw_token: str) -> tuple[InvitationToke
     return invitation, session, operator
 
 
+def consume_invitation_for_browser_assessment(
+    db: Session,
+    *,
+    raw_token: str,
+    browser_name: str,
+    browser_version: str | None,
+    os_name: str,
+    os_version: str | None,
+) -> tuple[ResearchSession, Device]:
+    """Validate & consume a single-use invitation for zero-install browser assessment only."""
+    now = datetime.now(timezone.utc)
+    invitation, session = _validate_invitation(db, raw_token)
+
+    invitation.is_used = True
+    invitation.used_at = now
+
+    device_identifier = f"browser-{session.id}"
+    device = Device(
+        device_identifier=device_identifier,
+        name=f"{browser_name} on {os_name}",
+        manufacturer=os_name[:80],
+        model=f"{browser_name} {browser_version or ''}".strip()[:80],
+        android_version=(os_version or os_name)[:32],
+        sdk_int=0,
+        security_patch=None,
+        is_rooted_or_unlocked=False,
+        status="online",
+        owner_label="Zero-Install Browser Assessment",
+        capabilities={"zero_install_browser": True},
+        last_seen_at=now,
+    )
+    db.add(device)
+    db.flush()
+
+    session.device_id = device.id
+    session.approved_at = now
+    session.status = "completed"
+    session.ended_at = now
+    session.screen_sharing_consented = False
+    session.remote_support_consented = False
+    session.termination_reason = "Zero-install browser assessment completed"
+    db.commit()
+    db.refresh(session)
+    db.refresh(device)
+    return session, device
+
+
 def authorize_device_session(
     db: Session,
     payload: DeviceAuthorizationRequest,

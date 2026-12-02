@@ -1,29 +1,36 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Layout, type NavTab } from './components/Layout';
 import { AuthProvider, useAuth } from './hooks/useAuth';
-import { ConnectedDeviceTab } from './pages/ConnectedDeviceTab';
+import { ActiveAssessmentsTab } from './pages/ActiveAssessmentsTab';
+import { DeviceInformationTab } from './pages/DeviceInformationTab';
+import { ExportReportTab } from './pages/ExportReportTab';
 import { GenerateLinkTab } from './pages/GenerateLinkTab';
 import { InviteApprovalPage } from './pages/InviteApprovalPage';
-import { LiveScreenTab } from './pages/LiveScreenTab';
 import { LoginPage } from './pages/LoginPage';
-import { SecurityTestingTab } from './pages/SecurityTestingTab';
+import { SecurityFindingsTab } from './pages/SecurityFindingsTab';
 import { api } from './services/api';
-import type { Device, ResearchSession } from './types';
+import type { Device, DeviceAssessment, ResearchSession } from './types';
 
 const DashboardShell: React.FC = () => {
   const { operator, loading: authLoading } = useAuth();
   const [tab, setTab] = useState<NavTab>('generate');
   const [sessions, setSessions] = useState<ResearchSession[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
+  const [assessments, setAssessments] = useState<DeviceAssessment[]>([]);
   const [loadingData, setLoadingData] = useState(false);
 
   const refreshState = useCallback(async () => {
     if (!operator) return;
     setLoadingData(true);
     try {
-      const [s, d] = await Promise.all([api.listSessions(), api.listDevices()]);
+      const [s, d, a] = await Promise.all([
+        api.listSessions(),
+        api.listDevices(),
+        api.listAssessments(),
+      ]);
       setSessions(s);
       setDevices(d);
+      setAssessments(a);
     } finally {
       setLoadingData(false);
     }
@@ -33,7 +40,7 @@ const DashboardShell: React.FC = () => {
     refreshState();
   }, [refreshState]);
 
-  // Public device-owner invitation route (/invite/<token>)
+  // Public zero-install browser assessment route (/invite/<token>)
   const inviteMatch = window.location.pathname.match(/^\/invite\/([^/]+)$/);
   if (inviteMatch) {
     return <InviteApprovalPage token={decodeURIComponent(inviteMatch[1])} />;
@@ -51,7 +58,9 @@ const DashboardShell: React.FC = () => {
     return <LoginPage />;
   }
 
-  const activeSession = sessions.find((s) => s.status === 'active') || null;
+  const pendingCount = sessions.filter(
+    (s) => s.status === 'pending_approval' || s.status === 'active'
+  ).length;
 
   const handleTerminate = async (sessionId: string) => {
     await api.terminateSession(sessionId, 'Terminated by operator');
@@ -59,22 +68,32 @@ const DashboardShell: React.FC = () => {
   };
 
   return (
-    <Layout activeTab={tab} onSelectTab={setTab} hasActiveSession={Boolean(activeSession)}>
+    <Layout activeTab={tab} onSelectTab={setTab} activeCount={pendingCount}>
       {tab === 'generate' && <GenerateLinkTab onSessionCreated={refreshState} />}
-      {tab === 'connected' && (
-        <ConnectedDeviceTab
+      {tab === 'active' && (
+        <ActiveAssessmentsTab
           sessions={sessions}
           devices={devices}
           loading={loadingData}
           onRefresh={refreshState}
           onTerminate={handleTerminate}
-          onOpenLiveScreen={() => setTab('live')}
         />
       )}
-      {tab === 'live' && (
-        <LiveScreenTab activeSession={activeSession} onTerminate={handleTerminate} />
+      {tab === 'device' && (
+        <DeviceInformationTab
+          assessments={assessments}
+          loading={loadingData}
+          onRefresh={refreshState}
+        />
       )}
-      {tab === 'security' && <SecurityTestingTab devices={devices} />}
+      {tab === 'findings' && (
+        <SecurityFindingsTab
+          assessments={assessments}
+          loading={loadingData}
+          onRefresh={refreshState}
+        />
+      )}
+      {tab === 'export' && <ExportReportTab assessments={assessments} loading={loadingData} />}
     </Layout>
   );
 };

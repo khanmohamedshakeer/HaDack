@@ -37,15 +37,8 @@ export const GenerateLinkTab: React.FC<GenerateLinkTabProps> = ({ onSessionCreat
     }
   };
 
-  // Build URL using current browser origin so LAN IPs work automatically
   const shareUrl = created
     ? `${window.location.origin}/invite/${created.invitation_token}`
-    : '';
-  const apiBase =
-    (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') ||
-    window.location.origin;
-  const deepLinkUrl = created
-    ? `hadack://invite/${created.invitation_token}?server=${encodeURIComponent(apiBase)}`
     : '';
 
   const copyText = async (text: string) => {
@@ -153,14 +146,10 @@ export const GenerateLinkTab: React.FC<GenerateLinkTabProps> = ({ onSessionCreat
 
           <div className="text-[11px] text-zinc-400 space-y-1">
             <div>
-              Token: <span className="font-mono text-zinc-200">{created.invitation_token}</span>
-            </div>
-            <div className="truncate">
-              Android App Deep Link:{' '}
-              <span className="font-mono text-emerald-300">{deepLinkUrl}</span>
+              Session ID: <span className="font-mono text-zinc-300">{created.session.id}</span>
             </div>
             <div>
-              Session ID: <span className="font-mono text-zinc-300">{created.session.id}</span>
+              Open this HTTPS link in any Android or desktop browser. Single-use only.
             </div>
           </div>
         </div>

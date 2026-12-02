@@ -6,7 +6,7 @@ from typing import List
 from sqlalchemy.orm import Session
 
 from app.models.security_finding import DeviceAssessment, SecurityFinding
-from app.schemas.research import AssessmentSubmitRequest
+from app.schemas.research import AssessmentSubmitRequest, BrowserAssessmentSubmitRequest
 
 _HIGH_RISK_PERMISSIONS = {
     "android.permission.READ_SMS",
@@ -254,6 +254,178 @@ def run_security_assessment(
         finding = SecurityFinding(
             assessment_id=assessment.id,
             device_id=payload.device_id,
+            rule_id=item["rule_id"],
+            title=item["title"],
+            category=item["category"],
+            severity=item["severity"],
+            description=item["description"],
+            evidence=item["evidence"],
+            remediation=item["remediation"],
+        )
+        db.add(finding)
+
+    db.commit()
+    db.refresh(assessment)
+    return assessment
+
+
+_BROWSER_LIMITATIONS = [
+    "Browser-based assessment only inspects attributes legitimately exposed by standard Web APIs.",
+    "Operating system kernel patch level, SELinux state, and installed third-party packages are not accessible from a browser.",
+    "Browser version checks are only flagged when a reliable major version is exposed by the User-Agent or UA-CH API.",
+]
+
+
+def _parse_major_version(version_str: str | None) -> int | None:
+    if not version_str:
+        return None
+    head = version_str.split(".", 1)[0].strip()
+    return int(head) if head.isdigit() else None
+
+
+def run_browser_security_assessment(
+    db: Session,
+    payload: BrowserAssessmentSubmitRequest,
+    *,
+    device_id: str,
+    session_id: str,
+) -> DeviceAssessment:
+    """Evaluate legitimately exposed browser security attributes and persist findings."""
+    findings: List[dict] = []
+
+    if not payload.https_used:
+        findings.append(
+            {
+                "rule_id": "WEB-TLS-001",
+                "title": "Assessment Loaded Over Insecure HTTP",
+                "category": "Transport Security",
+                "severity": "high",
+                "description": "The page was not served over HTTPS, exposing session metadata to network interception.",
+                "evidence": {"https_used": False},
+                "remediation": "Serve the assessment platform strictly over HTTPS with HSTS enabled.",
+            }
+        )
+
+    if not payload.is_secure_context:
+        findings.append(
+            {
+                "rule_id": "WEB-CTX-001",
+                "title": "Browser Not Running in a Secure Context",
+                "category": "Browser Security Context",
+                "severity": "high",
+                "description": "window.isSecureContext is false, which disables WebCrypto, WebAuthn, and Service Workers.",
+                "evidence": {"is_secure_context": False},
+                "remediation": "Ensure the origin uses valid TLS certificates and HTTPS.",
+            }
+        )
+
+    if not payload.webrtc_supported:
+        findings.append(
+            {
+                "rule_id": "WEB-RTC-001",
+                "title": "WebRTC Unavailable in Browser",
+                "category": "Browser Capabilities",
+                "severity": "low",
+                "description": "RTCPeerConnection is not exposed; peer-to-peer WebRTC diagnostics are unavailable.",
+                "evidence": {"webrtc_supported": False},
+                "remediation": "No action required unless WebRTC media diagnostics are needed.",
+            }
+        )
+
+    feats = payload.security_features
+    missing_security_apis = [
+        name
+        for name, supported in (
+            ("WebCrypto (crypto.subtle)", feats.web_crypto),
+            ("WebAuthn (PublicKeyCredential)", feats.webauthn),
+            ("Service Worker", feats.service_worker),
+        )
+        if not supported
+    ]
+    if missing_security_apis:
+        findings.append(
+            {
+                "rule_id": "WEB-FEAT-001",
+                "title": "Modern Browser Security APIs Unavailable",
+                "category": "Browser Security Features",
+                "severity": "medium",
+                "description": f"Missing security-related Web APIs: {', '.join(missing_security_apis)}.",
+                "evidence": {"missing_apis": missing_security_apis},
+                "remediation": "Use an up-to-date browser over HTTPS to enable WebCrypto and WebAuthn.",
+            }
+        )
+
+    major_ver = _parse_major_version(payload.browser_version)
+    browser_lower = payload.browser_name.lower()
+    if major_ver is not None and ("chrome" in browser_lower or "firefox" in browser_lower or "edge" in browser_lower):
+        if major_ver < 120:
+            findings.append(
+                {
+                    "rule_id": "WEB-BROW-001",
+                    "title": f"Potentially Outdated {payload.browser_name} Version ({payload.browser_version})",
+                    "category": "Browser Patch Currency",
+                    "severity": "medium",
+                    "description": (
+                        f"Identified {payload.browser_name} major version {major_ver}, which is behind current "
+                        "security release baselines."
+                    ),
+                    "evidence": {
+                        "browser_name": payload.browser_name,
+                        "browser_version": payload.browser_version,
+                    },
+                    "remediation": "Update the browser to the latest stable release via the device app store.",
+                }
+            )
+
+    penalty = sum(_SEVERITY_PENALTY.get(item["severity"], 0) for item in findings)
+    score = max(0, min(100, 100 - penalty))
+    risk_level = _compute_risk_level(score)
+
+    snapshot = {
+        "assessment_mode": "zero_install_browser",
+        "browser_name": payload.browser_name,
+        "browser_version": payload.browser_version,
+        "os_name": payload.os_name,
+        "os_version": payload.os_version,
+        "platform": payload.platform,
+        "user_agent": payload.user_agent,
+        "screen_dimensions": f"{payload.screen_width}x{payload.screen_height}",
+        "viewport_dimensions": f"{payload.viewport_width}x{payload.viewport_height}",
+        "device_pixel_ratio": payload.device_pixel_ratio,
+        "is_secure_context": payload.is_secure_context,
+        "https_used": payload.https_used,
+        "webrtc_supported": payload.webrtc_supported,
+        "connection_info": payload.connection_info.model_dump() if payload.connection_info else None,
+        "security_features": feats.model_dump(),
+        "limitations": _BROWSER_LIMITATIONS,
+    }
+
+    assessment = DeviceAssessment(
+        device_id=device_id,
+        session_id=session_id,
+        android_version=payload.os_version or payload.os_name,
+        sdk_int=0,
+        security_patch=None,
+        security_score=score,
+        risk_level=risk_level,
+        configuration_snapshot=snapshot,
+        permission_inventory=[],
+        diagnostic_logs=[
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "level": "INFO",
+                "tag": "HaDackBrowserAssessment",
+                "message": f"Zero-install browser assessment completed ({payload.browser_name} on {payload.os_name}).",
+            }
+        ],
+    )
+    db.add(assessment)
+    db.flush()
+
+    for item in findings:
+        finding = SecurityFinding(
+            assessment_id=assessment.id,
+            device_id=device_id,
             rule_id=item["rule_id"],
             title=item["title"],
             category=item["category"],

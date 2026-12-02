@@ -10,15 +10,20 @@ from app.models.operator import Operator
 from app.models.security_finding import DeviceAssessment, SecurityFinding
 from app.schemas.research import (
     AssessmentSubmitRequest,
+    BrowserAssessmentSubmitRequest,
     DeviceAssessmentResponse,
     FindingStatusUpdateRequest,
     SecurityFindingResponse,
 )
-from app.security.rate_limit import rate_limit_general
+from app.security.rate_limit import rate_limit_auth, rate_limit_general
 from app.services.audit_service import record_audit_event
 from app.services.auth_service import get_current_operator
 from app.services.device_service import get_device_or_404
-from app.services.research_engine import run_security_assessment
+from app.services.research_engine import (
+    run_browser_security_assessment,
+    run_security_assessment,
+)
+from app.services.session_service import consume_invitation_for_browser_assessment
 
 router = APIRouter(
     prefix="/api/v1/research",
@@ -64,6 +69,52 @@ def submit_assessment(
     return DeviceAssessmentResponse.model_validate(assessment)
 
 
+@router.post(
+    "/browser-assessments",
+    response_model=DeviceAssessmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_auth)],
+)
+def submit_browser_assessment(
+    payload: BrowserAssessmentSubmitRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> DeviceAssessmentResponse:
+    """Consume a single-use invitation token and evaluate browser-exposed security telemetry."""
+    session, device = consume_invitation_for_browser_assessment(
+        db,
+        raw_token=payload.invitation_token,
+        browser_name=payload.browser_name,
+        browser_version=payload.browser_version,
+        os_name=payload.os_name,
+        os_version=payload.os_version,
+    )
+    assessment = run_browser_security_assessment(
+        db,
+        payload,
+        device_id=device.id,
+        session_id=session.id,
+    )
+    record_audit_event(
+        db,
+        actor_type="device",
+        actor_id=device.id,
+        action="research.browser_assessment_completed",
+        target_type="session",
+        target_id=session.id,
+        severity="warning" if assessment.risk_level in ("high", "critical") else "info",
+        details={
+            "assessment_id": assessment.id,
+            "browser_name": payload.browser_name,
+            "os_name": payload.os_name,
+            "security_score": assessment.security_score,
+            "risk_level": assessment.risk_level,
+        },
+        ip_address=_client_ip(request),
+    )
+    return DeviceAssessmentResponse.model_validate(assessment)
+
+
 @router.get("/assessments", response_model=List[DeviceAssessmentResponse])
 def list_assessments(
     device_id: Optional[str] = Query(default=None),
@@ -87,6 +138,52 @@ def get_assessment(
     assessment = db.query(DeviceAssessment).filter(DeviceAssessment.id == assessment_id).first()
     if not assessment:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assessment not found.")
+    return DeviceAssessmentResponse.model_validate(assessment)
+
+
+@router.post(
+    "/browser-assessments",
+    response_model=DeviceAssessmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_auth)],
+)
+def submit_browser_assessment(
+    payload: BrowserAssessmentSubmitRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> DeviceAssessmentResponse:
+    """Consume a single-use invitation token and evaluate browser-exposed security telemetry."""
+    session, device = consume_invitation_for_browser_assessment(
+        db,
+        raw_token=payload.invitation_token,
+        browser_name=payload.browser_name,
+        browser_version=payload.browser_version,
+        os_name=payload.os_name,
+        os_version=payload.os_version,
+    )
+    assessment = run_browser_security_assessment(
+        db,
+        payload,
+        device_id=device.id,
+        session_id=session.id,
+    )
+    record_audit_event(
+        db,
+        actor_type="device",
+        actor_id=device.id,
+        action="research.browser_assessment_completed",
+        target_type="session",
+        target_id=session.id,
+        severity="warning" if assessment.risk_level in ("high", "critical") else "info",
+        details={
+            "assessment_id": assessment.id,
+            "browser_name": payload.browser_name,
+            "os_name": payload.os_name,
+            "security_score": assessment.security_score,
+            "risk_level": assessment.risk_level,
+        },
+        ip_address=_client_ip(request),
+    )
     return DeviceAssessmentResponse.model_validate(assessment)
 
 

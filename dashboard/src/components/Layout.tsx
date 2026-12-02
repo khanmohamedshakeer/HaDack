@@ -1,27 +1,28 @@
 import React from 'react';
-import { Link2, LogOut, Monitor, Shield, ShieldAlert, Smartphone } from 'lucide-react';
+import { Activity, Download, Link2, LogOut, Shield, ShieldAlert, Smartphone } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 
-export type NavTab = 'generate' | 'connected' | 'live' | 'security';
+export type NavTab = 'generate' | 'active' | 'device' | 'findings' | 'export';
 
 interface LayoutProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
-  hasActiveSession: boolean;
+  activeCount: number;
   children: React.ReactNode;
 }
 
 const TABS: Array<{ id: NavTab; label: string; icon: React.FC<{ className?: string }> }> = [
   { id: 'generate', label: 'Generate Link', icon: Link2 },
-  { id: 'connected', label: 'Connected Device', icon: Smartphone },
-  { id: 'live', label: 'Live Screen', icon: Monitor },
-  { id: 'security', label: 'Security Testing', icon: ShieldAlert },
+  { id: 'active', label: 'Active Assessments', icon: Activity },
+  { id: 'device', label: 'Device Information', icon: Smartphone },
+  { id: 'findings', label: 'Security Findings', icon: ShieldAlert },
+  { id: 'export', label: 'Export Report', icon: Download },
 ];
 
 export const Layout: React.FC<LayoutProps> = ({
   activeTab,
   onSelectTab,
-  hasActiveSession,
+  activeCount,
   children,
 }) => {
   const { operator, logout } = useAuth();
@@ -34,24 +35,24 @@ export const Layout: React.FC<LayoutProps> = ({
             <Shield className="h-5 w-5 text-emerald-400" />
             <span className="text-sm font-semibold tracking-wide text-zinc-100">HaDack</span>
             <span className="hidden sm:inline text-xs text-zinc-500">
-              · Android Security Research
+              · Zero-Install Android Security Assessment
             </span>
           </div>
 
           <div className="flex items-center gap-3 text-xs">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${
-                hasActiveSession
+                activeCount > 0
                   ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
                   : 'bg-zinc-900 border-zinc-800 text-zinc-400'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  hasActiveSession ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'
+                  activeCount > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'
                 }`}
               />
-              {hasActiveSession ? 'Device Active' : 'Standby'}
+              {activeCount > 0 ? `${activeCount} Pending` : 'Ready'}
             </span>
 
             <span className="hidden sm:inline text-zinc-400">{operator?.email}</span>

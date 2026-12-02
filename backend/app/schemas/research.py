@@ -81,3 +81,40 @@ class DeviceAssessmentResponse(BaseModel):
 
 class FindingStatusUpdateRequest(BaseModel):
     status: str = Field(..., pattern=r"^(open|acknowledged|resolved)$")
+
+
+class BrowserSecurityFeatures(BaseModel):
+    web_crypto: bool = False
+    service_worker: bool = False
+    webauthn: bool = False
+    permissions_api: bool = False
+    clipboard_api: bool = False
+    cookies_enabled: bool = False
+
+
+class BrowserConnectionInfo(BaseModel):
+    effective_type: Optional[str] = Field(default=None, max_length=32)
+    downlink_mbps: Optional[float] = None
+    rtt_ms: Optional[int] = None
+    save_data: Optional[bool] = None
+
+
+class BrowserAssessmentSubmitRequest(BaseModel):
+    invitation_token: str = Field(..., min_length=16, max_length=256)
+    browser_name: str = Field(..., max_length=64)
+    browser_version: Optional[str] = Field(default=None, max_length=64)
+    os_name: str = Field(..., max_length=64)
+    os_version: Optional[str] = Field(default=None, max_length=64)
+    platform: Optional[str] = Field(default=None, max_length=64)
+    user_agent: str = Field(..., max_length=512)
+    screen_width: int = Field(..., ge=0, le=16384)
+    screen_height: int = Field(..., ge=0, le=16384)
+    viewport_width: int = Field(..., ge=0, le=16384)
+    viewport_height: int = Field(..., ge=0, le=16384)
+    device_pixel_ratio: float = Field(default=1.0, ge=0.1, le=16.0)
+    is_secure_context: bool
+    https_used: bool
+    webrtc_supported: bool
+    connection_info: Optional[BrowserConnectionInfo] = None
+    security_features: BrowserSecurityFeatures
+

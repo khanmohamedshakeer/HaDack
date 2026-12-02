@@ -113,7 +113,10 @@ def generate_assessment_pdf(device: Device, assessment: DeviceAssessment) -> byt
 
     elements.append(Paragraph("3. Configuration Snapshot", section_style))
     cfg_rows = [["Setting", "Observed Value"]]
+    limitations = assessment.configuration_snapshot.get("limitations")
     for k, v in assessment.configuration_snapshot.items():
+        if k == "limitations":
+            continue
         cfg_rows.append([str(k), str(v)])
     cfg_table = Table(cfg_rows, colWidths=[85 * mm, 87 * mm])
     cfg_table.setStyle(
@@ -129,6 +132,11 @@ def generate_assessment_pdf(device: Device, assessment: DeviceAssessment) -> byt
         )
     )
     elements.append(cfg_table)
+
+    if isinstance(limitations, list) and limitations:
+        elements.append(Paragraph("4. Assessment Limitations", section_style))
+        for item in limitations:
+            elements.append(Paragraph(f"• {item}", body_style))
 
     doc.build(elements)
     return buffer.getvalue()

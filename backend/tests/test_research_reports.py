@@ -80,3 +80,86 @@ def test_security_assessment_and_pdf_report(client, auth_headers):
     assert pdf_res.status_code == 200
     assert pdf_res.headers["content-type"] == "application/pdf"
     assert pdf_res.content.startswith(b"%PDF")
+
+
+def test_zero_install_browser_assessment_workflow(client, auth_headers):
+    sess_res = client.post(
+        "/api/v1/sessions",
+        json={
+            "title": "Zero-Install Android Chrome Check",
+            "purpose": "Assess browser transport and security capabilities.",
+            "duration_minutes": 30,
+            "invitation_ttl_minutes": 10,
+        },
+        headers=auth_headers,
+    )
+    assert sess_res.status_code == 201
+    raw_token = sess_res.json()["invitation_token"]
+    session_id = sess_res.json()["session"]["id"]
+
+    submit = client.post(
+        "/api/v1/research/browser-assessments",
+        json={
+            "invitation_token": raw_token,
+            "browser_name": "Chrome",
+            "browser_version": "115.0.0.0",
+            "os_name": "Android",
+            "os_version": "14",
+            "platform": "Linux armv8l",
+            "user_agent": "Mozilla/5.0 (Linux; Android 14) Chrome/115.0.0.0 Mobile Safari/537.36",
+            "screen_width": 412,
+            "screen_height": 915,
+            "viewport_width": 412,
+            "viewport_height": 780,
+            "device_pixel_ratio": 2.625,
+            "is_secure_context": True,
+            "https_used": True,
+            "webrtc_supported": True,
+            "connection_info": {"effective_type": "4g", "downlink_mbps": 10.0, "rtt_ms": 50},
+            "security_features": {
+                "web_crypto": True,
+                "service_worker": True,
+                "webauthn": True,
+                "permissions_api": True,
+                "clipboard_api": True,
+                "cookies_enabled": True,
+            },
+        },
+    )
+    assert submit.status_code == 201
+    data = submit.json()
+    assert data["session_id"] == session_id
+    assert data["configuration_snapshot"]["assessment_mode"] == "zero_install_browser"
+    assert len(data["configuration_snapshot"]["limitations"]) >= 1
+    rule_ids = [f["rule_id"] for f in data["findings"]]
+    assert "WEB-BROW-001" in rule_ids
+
+    # Token cannot be reused
+    reuse = client.post(
+        "/api/v1/research/browser-assessments",
+        json={
+            "invitation_token": raw_token,
+            "browser_name": "Chrome",
+            "os_name": "Android",
+            "user_agent": "Mozilla/5.0",
+            "screen_width": 400,
+            "screen_height": 800,
+            "viewport_width": 400,
+            "viewport_height": 700,
+            "is_secure_context": True,
+            "https_used": True,
+            "webrtc_supported": True,
+            "security_features": {},
+        },
+    )
+    assert reuse.status_code == 410
+
+    # Session must NOT have screen sharing or remote support authorized
+    sess_detail = client.get(f"/api/v1/sessions/{session_id}", headers=auth_headers).json()
+    assert sess_detail["screen_sharing_consented"] is False
+    assert sess_detail["remote_support_consented"] is False
+
+    # PDF export succeeds
+    pdf_res = client.get(f"/api/v1/reports/assessments/{data['id']}/pdf", headers=auth_headers)
+    assert pdf_res.status_code == 200
+    assert pdf_res.content.startswith(b"%PDF")

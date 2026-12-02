@@ -179,6 +179,42 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  submitBrowserAssessment: (payload: {
+    invitation_token: string;
+    browser_name: string;
+    browser_version?: string;
+    os_name: string;
+    os_version?: string;
+    platform?: string;
+    user_agent: string;
+    screen_width: number;
+    screen_height: number;
+    viewport_width: number;
+    viewport_height: number;
+    device_pixel_ratio: number;
+    is_secure_context: boolean;
+    https_used: boolean;
+    webrtc_supported: boolean;
+    connection_info?: {
+      effective_type?: string;
+      downlink_mbps?: number;
+      rtt_ms?: number;
+      save_data?: boolean;
+    };
+    security_features: {
+      web_crypto: boolean;
+      service_worker: boolean;
+      webauthn: boolean;
+      permissions_api: boolean;
+      clipboard_api: boolean;
+      cookies_enabled: boolean;
+    };
+  }) =>
+    request<DeviceAssessment>('/api/v1/research/browser-assessments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   listFindings: (severity?: string) =>
     request<SecurityFinding[]>(
       `/api/v1/research/findings${severity ? `?severity=${encodeURIComponent(severity)}` : ''}`
